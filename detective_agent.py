@@ -18,12 +18,19 @@ import datetime
 from typing import List, Dict, Any, Optional, Tuple, Set
 from urllib.parse import urlparse, urljoin
 
+# Set debug level temporarily
+logging.getLogger('enhanced_artifact_detector').setLevel(logging.DEBUG)
+logging.getLogger('detective_agent').setLevel(logging.DEBUG)
+logging.getLogger('name_artifact_extractor').setLevel(logging.DEBUG)
+
 # Import internal modules
 from narrative_matrix import NarrativeMatrix
 from llm_integration import LLMIntegration
 from crawler import Crawler
 from wayback_integration import WaybackMachine
-from artifact_extractor import extract_artifacts_from_html
+from enhanced_artifact_detector import EnhancedArtifactDetector
+# Initialize the detector once to avoid multiple initializations
+artifact_detector = EnhancedArtifactDetector()
 from config_loader import get_api_key
 from fetch import fetch_page  # Import fetch_page directly
 
@@ -70,6 +77,7 @@ class DetectiveAgent:
         # Initialize components
         self.narrative_matrix = NarrativeMatrix()
         self.llm = LLMIntegration(use_claude=True)
+        self.llm_calls_count = 0
         self.crawler = Crawler()
         self.wayback = WaybackMachine()
         
@@ -84,7 +92,26 @@ class DetectiveAgent:
         
         # Research metadata
         self.investigation_strategies = {}
+        
+        # Initialize entity aliases with variations of the entity name
         self.entity_aliases = set([entity])
+        if entity:
+            # Add variations (first name, last name)
+            name_parts = entity.split()
+            for part in name_parts:
+                if len(part) > 2:  # Only add name parts that are reasonably long
+                    self.entity_aliases.add(part)
+            
+            # Add common forms of the entity name
+            # If entity is "John Smith", also exclude "smith, john" etc.
+            if len(name_parts) > 1:
+                self.entity_aliases.add(f"{name_parts[-1]}, {' '.join(name_parts[:-1])}")
+        
+        # Discovery tracking for efficient deduplication
+        self.unique_discovery_contents = set()
+        
+        # Initialize excluded names for auto-filtering
+        self.excluded_names = self.entity_aliases.copy()
         
         # Set priority domains that are likely to contain valuable artifacts
         self.priority_domains = set([
@@ -115,6 +142,11 @@ class DetectiveAgent:
         # Initialize research state
         self._initialize_research()
         
+        # Check if research queue is empty after initialization
+        if len(self.research_queue) == 0:
+            logger.error("Research queue is empty after initialization. Cannot proceed with investigation.")
+            return []
+            
         # Main investigation loop
         while self._should_continue_investigation():
             self.current_iteration += 1
@@ -124,13 +156,15 @@ class DetectiveAgent:
             target = self._get_next_investigation_target()
             if not target:
                 logger.warning("No more targets to investigate")
-                self.idle_iterations += 1
-                if self.idle_iterations >= self.max_idle_iterations:
-                    logger.info(f"Reached maximum idle iterations ({self.max_idle_iterations})")
-                    break
                 
                 # Ask the LLM for new investigation ideas
                 self._generate_new_leads()
+                
+                # If still no targets after generating new leads, exit
+                if len(self.research_queue) == 0:
+                    logger.info("No targets in research queue after generating new leads. Ending investigation.")
+                    break
+                    
                 continue
             
             # Execute the investigation
@@ -151,8 +185,7 @@ class DetectiveAgent:
                 self._log_investigation_results(target, new_discoveries, new_targets)
             else:
                 # No new discoveries in this iteration
-                logger.info(f"No new discoveries in iteration {self.current_iteration}")
-                self.idle_iterations += 1
+                logger.info(f"No new discoveries in iteration {self.current_iteration}, continuing with next target")
             
             # Save state after each iteration
             self._save_state()
@@ -165,6 +198,16 @@ class DetectiveAgent:
         
         return self.discoveries
     
+    def _get_llm_instance(self):
+        """Alternate between Claude and GPT for each call."""
+        use_claude = (self.llm_calls_count % 2 == 0)
+        self.llm_calls_count += 1
+        
+        llm_type = "Claude" if use_claude else "GPT"
+        logger.info(f"Using {llm_type} for LLM call #{self.llm_calls_count}")
+        
+        return LLMIntegration(use_claude=use_claude, use_openai=not use_claude)
+
     def _initialize_research(self):
         """Initialize the research state with initial targets and strategies."""
         logger.info("Initializing research...")
@@ -219,8 +262,111 @@ class DetectiveAgent:
         """Get the initial research strategy from the LLM."""
         logger.info("Getting initial research strategy from LLM...")
         
-        # Use LLM to generate research strategy
-        strategy = self.llm.generate_research_strategy(self.objective, self.entity)
+        # Custom prompt with explicit JSON format
+        prompt = f"""
+You are a digital detective investigating: "{self.objective}"
+
+MISSION: Hunt for "narrative artifacts" - historical names, code, wallets, or terminology that can create compelling backstories for cryptocurrency token launches. The best narratives come from authentic discoveries with interesting stories.
+
+SUCCESSFUL NARRATIVE EXAMPLES:
+- SimpleToken: Contract code found in 2016 Ethereum.org archives → launched using that exact code
+- Simple Wallet: Private key discovered in same archives → token launched from that wallet  
+- Buckazood: 1990s Sierra game fictional currency with Bitcoin-like logo → speculation about Hal Finney
+- Signa: Old Ethereum logo (two overlapping Sigma symbols) → launched as historical tribute
+- Zeus: Matt Furie's dog name found by digging through his website photos → personal connection
+- PEPE1.0: Original Pepe drawing found in Matt Furie's court evidence vs Alex Jones → legal archaeology  
+- Strawberry: Female Pepe discovered in Matt Furie's unpublished book → insider knowledge
+- Casinu: Token name later referenced by Vitalik in academic paper → retroactive validation
+- NexF: FBI token for busting market makers, revealed later as evidence → government conspiracy
+
+MY CAPABILITIES:
+✓ Crawl current websites and extract content
+✓ Wayback Machine access (2013-2025, especially 2013-2017 crypto goldmine)
+✓ GitHub repository mining and commit history analysis  
+✓ Targeted search queries across the web
+✓ Forum profile investigation and historical posts
+✓ Court documents and academic paper analysis
+✓ Archive snapshot analysis from key time periods
+✓ Social media archaeology and deleted content recovery
+
+TARGET: {self.entity}
+FOCUS PERIODS: [Add relevant timeframes for this entity]
+KNOWN ALIASES: [Any already discovered]
+
+WHAT I NEED FROM YOU:
+1. Specific URLs (not generic suggestions) - GitHub repos, forum profiles, archive pages
+2. Targeted search queries with clear rationale for each
+3. Historical time periods for Wayback investigation (when were they most active?)
+4. Priority ranking of targets (what's most likely to contain artifacts?)
+
+EXCLUDE: Obvious biographical info, well-known facts, their actual name variations
+
+FORMAT: Return JSON with website_targets, search_queries, wayback_targets, github_targets arrays.
+Be specific and tactical - I need exact URLs and search terms that will uncover hidden artifacts.
+
+Please respond with ONLY a JSON object in this exact format:
+{{
+    "sources": [
+        "https://github.com/vbuterin",
+        "https://bitcointalk.org/index.php?action=profile;u=11772",
+        "https://vitalik.ca"
+    ],
+    "search_queries": [
+        "Vitalik Buterin early username",
+        "Vitalik Buterin Bitcoin forum handle"
+    ],
+    "information_types": [
+        "usernames",
+        "project names",
+        "handles",
+        "contract addresses",
+        "wallet addresses",
+        "private keys",
+        "code snippets",
+        "early prototypes",
+        "forgotten projects"
+    ],
+    "time_periods": [
+        "2011-2013 Bitcoin forum era",
+        "2013-2015 early Ethereum development",
+        "2016-2017 ICO boom period"
+    ]
+}}
+
+Return ONLY the JSON object, no other text.
+"""
+        
+        # Use alternating LLM for this call
+        llm = self._get_llm_instance()
+        
+        if llm.use_claude:
+            result = llm._call_claude(prompt)
+        elif llm.use_openai:
+            result = llm._call_openai(prompt)
+        else:
+            logger.error("No LLM service available")
+            result = "{}"
+        
+        # Extract JSON from the response
+        try:
+            json_str = llm._extract_json(result)
+            data = json.loads(json_str)
+            
+            strategy = {
+                "sources": data.get("sources", []),
+                "search_queries": data.get("search_queries", []),
+                "information_types": data.get("information_types", []),
+                "time_periods": data.get("time_periods", [])
+            }
+        except Exception as e:
+            logger.error(f"Error parsing LLM response: {e}")
+            logger.debug(f"Raw LLM response: {result}")
+            strategy = {
+                "sources": [],
+                "search_queries": [],
+                "information_types": [],
+                "time_periods": []
+            }
         
         # Log the strategy
         logger.info(f"Initial research strategy obtained:")
@@ -228,35 +374,10 @@ class DetectiveAgent:
         logger.info(f"Search queries: {strategy.get('search_queries', [])}")
         logger.info(f"Information types: {strategy.get('information_types', [])}")
         
-        # If strategy is empty or missing critical components, add fallback values for testing
+        # If strategy is empty or missing critical components, return empty strategy
         if not strategy.get('sources') and not strategy.get('search_queries'):
-            logger.warning("LLM returned empty strategy, adding fallback values for testing")
-            strategy['sources'] = [
-                # Direct links to high-value, artifact-rich pages
-                "https://github.com/vbuterin",  # GitHub profile
-                "https://bitcointalk.org/index.php?action=profile;u=11772",  # BitcoinTalk profile (known username)
-                "https://ethereum.org/en/history/",  # Ethereum history page
-                "https://ethereum.org/en/foundation/",  # Foundation page with potential names
-                "https://github.com/ethereum/wiki/wiki/Vitalik-Buterin",  # Wiki page about Vitalik
-                
-                # Repository pages with potential commit history and usernames
-                "https://github.com/vbuterin?tab=repositories",
-                "https://github.com/ethereum/EIPs/graphs/contributors",
-                "https://github.com/ethereum/yellowpaper/graphs/contributors",
-                
-                # Wayback Machine archives for historical content
-                "https://web.archive.org/web/20140601000000/http://vitalik.ca",
-                "https://web.archive.org/web/20150601000000/http://vitalik.ca/about.html",
-                "https://web.archive.org/web/20131201000000/https://bitcointalk.org/index.php?action=profile;u=11772"
-            ]
-            # Replace vague search queries with direct, specific URLs
-            strategy['search_queries'] = []
-            strategy['information_types'] = [
-                "usernames",
-                "handles",
-                "email addresses",
-                "social media profiles"
-            ]
+            logger.error("LLM strategy generation failed - no targets to investigate")
+            return {}
         
         return strategy
     
@@ -321,7 +442,12 @@ class DetectiveAgent:
             
             # Extract artifacts from the content
             logger.info(f"Extracting artifacts from {len(html_content)} bytes of content from {final_url}")
-            artifacts = extract_artifacts_from_html(html_content, final_url)
+            artifacts = artifact_detector.extract_artifacts(
+                html_content, 
+                final_url, 
+                objective=self.objective,
+                entity=self.entity
+            )
             logger.info(f"Found {len(artifacts)} artifacts from {final_url}")
             
             # Process the artifacts into discoveries
@@ -394,7 +520,13 @@ class DetectiveAgent:
                 })
             
             logger.info(f"Extracting artifacts from {len(html_content)} bytes of Wayback content from {wayback_url}")
-            artifacts = extract_artifacts_from_html(html_content, wayback_url, date=timestamp)
+            artifacts = artifact_detector.extract_artifacts(
+                html_content, 
+                wayback_url, 
+                date=timestamp,
+                objective=self.objective,
+                entity=self.entity
+            )
             logger.info(f"Found {len(artifacts)} artifacts from Wayback snapshot {wayback_url}")
             
             # Process the artifacts into discoveries
@@ -481,7 +613,13 @@ class DetectiveAgent:
                     
                     # Extract artifacts from the content
                     logger.info(f"Extracting artifacts from {len(html_content)} bytes of Wayback content from {snapshot_url}")
-                    artifacts = extract_artifacts_from_html(html_content, snapshot_url, date=snapshot.get('timestamp'))
+                    artifacts = artifact_detector.extract_artifacts(
+                        html_content, 
+                        snapshot_url, 
+                        date=snapshot.get('timestamp'),
+                        objective=self.objective,
+                        entity=self.entity
+                    )
                     logger.info(f"Found {len(artifacts)} artifacts from Wayback snapshot {snapshot_url}")
                     
                     # Process the artifacts into discoveries
@@ -585,36 +723,141 @@ class DetectiveAgent:
         if not artifacts:
             return []
         
-        logger.info(f"Processing {len(artifacts)} artifacts from {source_url}")
+        # Log raw artifacts before processing
+        logger.info(f"Raw artifacts from {source_url}: {len(artifacts)} total")
+        for i, artifact in enumerate(artifacts):
+            logger.debug(f"Raw artifact {i+1}: {artifact.get('summary', 'No summary')} ({artifact.get('type', 'unknown')})")
         
+        # Track artifacts for deduplication within this batch
+        batch_artifacts = {}
         new_discoveries = []
+        skipped_count = 0
         
         for artifact in artifacts:
+            artifact_type = artifact.get('type', 'unknown')
+            content = artifact.get('content', '')
+            name = artifact.get('name', '')
+            
+            # Skip empty content
+            if not content and not name:
+                skipped_count += 1
+                continue
+                
+            # Normalize content for deduplication within this batch using type-specific normalization
+            normalized_content = self._normalize_content(content, content_type=artifact_type)
+            
+            # For name artifacts, also normalize the name field
+            normalized_name = None
+            if artifact_type == 'name' and name:
+                normalized_name = self._normalize_content(name, content_type='name')
+            
+            # Skip if we already processed this artifact in this batch - check both content and name
+            if (normalized_content and normalized_content in batch_artifacts) or \
+               (normalized_name and normalized_name in batch_artifacts):
+                logger.info(f"Skipping duplicate artifact within batch: {content[:40]}...")
+                skipped_count += 1
+                continue
+                
+            # Track this artifact for batch deduplication
+            if normalized_content:
+                batch_artifacts[normalized_content] = True
+            if normalized_name:
+                batch_artifacts[normalized_name] = True
+                
+            # For name artifacts, also do an extra check against core name (no special chars)
+            if artifact_type == 'name' and content:
+                core_name = re.sub(r'[^\w]', '', content.lower())
+                if core_name in batch_artifacts:
+                    logger.info(f"Skipping name with same core within batch: {content}")
+                    skipped_count += 1
+                    continue
+                if core_name:
+                    batch_artifacts[core_name] = True
+                
             # Skip low-scoring artifacts and prioritize high-value types
             score = artifact.get('score', 0)
-            artifact_type = artifact.get('type', 'unknown')
             
-            # Increase scores for high-value artifact types related to names
-            if artifact_type in ['username', 'alias', 'wallet_address', 'private_key']:
-                score += 2
-            
-            # Boost score for artifacts that match our entity or previously found aliases
-            content = artifact.get('content', '').lower()
-            if any(alias.lower() in content for alias in self.entity_aliases):
-                score += 1
+            # For name artifacts, apply additional filtering and scoring
+            if artifact_type == 'name':
+                # Skip if content looks like a sentence fragment (with common prepositions/articles)
+                words = content.split()
+                if any(word.lower() in ['the', 'a', 'an', 'of', 'to', 'from', 'by', 'with', 'for', 'in', 'on', 'at'] 
+                      for word in words[:1] + words[-1:]):  # Check first and last word
+                    logger.debug(f"Skipping sentence fragment: {content}")
+                    skipped_count += 1
+                    continue
                 
-            # Skip artifacts that are still low-scoring after adjustments
-            if score <= 0:
+                # Skip if the name is part of the entity or in entity aliases
+                if self.entity and (self.entity.lower() in content.lower() or 
+                                   any(alias.lower() in content.lower() for alias in self.entity_aliases)):
+                    logger.debug(f"Skipping entity-related name: {content}")
+                    skipped_count += 1
+                    continue
+                
+                # Additional checks for name quality
+                if re.search(r'[\n\r\t]', content):  # Contains newlines or tabs
+                    logger.debug(f"Skipping name with invalid characters: {content}")
+                    skipped_count += 1
+                    continue
+                    
+                # Skip names that are too short or too long
+                if len(content) < 2 or len(content) > 30:
+                    logger.debug(f"Skipping name with invalid length: {content}")
+                    skipped_count += 1
+                    continue
+                
+                # Boost valuable name types
+                subtype = artifact.get('subtype', '')
+                if subtype == 'username':
+                    score += 0.2
+                elif subtype == 'pseudonym':
+                    score += 0.3
+                elif subtype == 'project_name':
+                    score += 0.2
+                else:
+                    score += 0.1  # Generic name boost
+                
+                # Boost score for artifacts that look like usernames/handles (alphanumeric with underscores)
+                if re.match(r'^[a-zA-Z0-9_-]+$', content):
+                    score += 0.2
+                
+                # Further boost GitHub handles and other valuable username formats
+                if re.match(r'^[a-zA-Z][a-zA-Z0-9_-]{2,}$', content):
+                    score += 0.1
+                
+                # Penalize names with too many spaces (likely sentence fragments)
+                space_ratio = content.count(' ') / len(content) if len(content) > 0 else 0
+                score -= space_ratio * 0.4
+                
+                # Penalize names where a high percentage of words are common stopwords
+                if len(words) > 1:
+                    stopwords = ['the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+                                'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'shall',
+                                'should', 'can', 'could', 'may', 'might', 'must', 'of', 'to', 'from',
+                                'by', 'with', 'for', 'in', 'on', 'at', 'as', 'this', 'that', 'these',
+                                'those', 'their', 'his', 'her', 'its', 'our', 'your', 'my', 'mine']
+                    stopword_count = sum(1 for word in words if word.lower() in stopwords)
+                    if stopword_count / len(words) > 0.3:  # More than 30% stopwords
+                        score -= 0.3
+            else:
+                # For non-name artifacts, use standard scoring boosts
+                if artifact_type in ['username', 'alias', 'wallet_address', 'private_key']:
+                    score += 0.2
+            
+            # Skip artifacts that are low-scoring after adjustments
+            if score < 0.3:  # Increased minimum threshold
+                logger.debug(f"Skipping low-scoring artifact: {content} (score: {score})")
+                skipped_count += 1
                 continue
                 
             # Update the artifact score with our adjustments
-            artifact['score'] = score
+            artifact['score'] = min(1.0, score)  # Cap at 1.0
             
             # Create a discovery from the artifact
             discovery = {
                 'id': artifact.get('hash', str(len(self.discoveries) + len(new_discoveries) + 1)),
                 'type': artifact.get('type', 'unknown'),
-                'content': artifact.get('content', ''),
+                'content': content,
                 'summary': artifact.get('summary', ''),
                 'source_url': source_url,
                 'original_url': original_url if is_wayback else source_url,
@@ -622,23 +865,69 @@ class DetectiveAgent:
                 'date': artifact.get('date'),
                 'score': artifact.get('score', 0),
                 'timestamp': self._get_timestamp(),
-                'iteration': self.current_iteration
+                'iteration': self.current_iteration,
+                'name': name  # Preserve the name field if present
             }
             
-            # Check if this discovery is new
-            if not self._is_duplicate_discovery(discovery):
-                # Add to discoveries list
-                self.discoveries.append(discovery)
-                new_discoveries.append(discovery)
+            # Check for duplicates against all previous discoveries
+            logger.debug(f"Checking duplicate for: {discovery['summary']}")
+            if self._is_duplicate_discovery(discovery):
+                # Log with more details about what was skipped to help with debugging
+                if discovery.get('type') == 'name':
+                    logger.debug(f"Skipping duplicate: '{content}' (source: {source_url})")
+                else:
+                    logger.debug(f"Skipping duplicate: {content[:40]}... (type: {discovery.get('type')})")
+                skipped_count += 1
+                continue
                 
-                # Update entity aliases if this is a name-related discovery
-                if artifact.get('type') in ['username', 'alias', 'wallet_address']:
-                    self.entity_aliases.add(artifact.get('content', ''))
+            # If we get here, this is a new, unique discovery
+            logger.info(f"Adding new discovery: {content[:40]}... (type: {discovery.get('type')})")
+            self.discoveries.append(discovery)
+            new_discoveries.append(discovery)
             
-            # Log the discovery
-            logger.info(f"Discovery: {discovery['type']} - {discovery['summary']}")
+            # Update entity aliases if this is a name-related discovery
+            if artifact_type in ['username', 'alias', 'wallet_address', 'name']:
+                self.entity_aliases.add(content)
+            
+            # Log the new discovery
+            logger.info(f"New unique discovery: {discovery['type']} - {discovery['summary']}")
         
-        logger.info(f"Processed {len(new_discoveries)} new discoveries from {source_url}")
+        # Log summary information with more details
+        logger.info(f"Processed {len(artifacts)} artifacts from {source_url}")
+        logger.info(f"Added {len(new_discoveries)} new discoveries, filtered {len(artifacts) - len(new_discoveries)} duplicates/low-quality")
+        
+        # Add more detailed summary for name artifacts to help with debugging
+        name_artifacts = [d for d in new_discoveries if d.get('type') == 'name']
+        if name_artifacts:
+            # Group by subtype for better organization
+            by_subtype = {}
+            for artifact in name_artifacts:
+                subtype = artifact.get('subtype', 'unknown')
+                if subtype not in by_subtype:
+                    by_subtype[subtype] = []
+                by_subtype[subtype].append(artifact)
+            
+            # Log summary by subtype
+            logger.info(f"New unique name artifacts ({len(name_artifacts)}) by type:")
+            for subtype, artifacts in by_subtype.items():
+                logger.info(f"  {subtype} ({len(artifacts)}):")
+                # Sort by score (highest first)
+                sorted_artifacts = sorted(artifacts, key=lambda x: x.get('score', 0), reverse=True)
+                # Show top 5 per subtype
+                for artifact in sorted_artifacts[:5]:
+                    logger.info(f"    - '{artifact.get('content', '')}' (score: {artifact.get('score', 0)})")
+                if len(sorted_artifacts) > 5:
+                    logger.info(f"    - ... and {len(sorted_artifacts) - 5} more")
+                    
+            # Show top names across all subtypes
+            logger.info(f"Top 10 highest-scoring name artifacts overall:")
+            top_artifacts = sorted(name_artifacts, key=lambda x: x.get('score', 0), reverse=True)[:10]
+            for artifact in top_artifacts:
+                logger.info(f"  - '{artifact.get('content', '')}' ({artifact.get('subtype', 'unknown')}, score: {artifact.get('score', 0)})")
+                
+            # Log the duplicate count
+            logger.info(f"Skipped {skipped_count} duplicate or filtered artifacts")
+        
         return new_discoveries
     
     def _consult_llm_for_next_steps(self, discoveries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -689,11 +978,17 @@ Format your suggestions as a JSON object with the following structure:
 Be specific, not generic. Use exact URLs and search terms tailored to our objective.
 """
         
-        # Call the LLM
+        # Call the LLM with alternating models
         try:
-            # First try using analyze which expects a JSON response
-            response = self.llm._call_claude(prompt)
-            json_str = self.llm._extract_json(response)
+            # Use our alternating LLM functionality
+            llm = self._get_llm_instance()
+            
+            if llm.use_claude:
+                response = llm._call_claude(prompt)
+            else:
+                response = llm._call_openai(prompt)
+                
+            json_str = llm._extract_json(response)
             suggestions = json.loads(json_str)
             
             # Log the LLM suggestions
@@ -826,10 +1121,17 @@ Format your suggestions as a JSON object with the following structure:
 Be creative and specific. Think of sources we haven't tried yet.
 """
         
-        # Call the LLM
+        # Call the LLM with alternating models
         try:
-            response = self.llm._call_claude(prompt)
-            json_str = self.llm._extract_json(response)
+            # Use our alternating LLM functionality
+            llm = self._get_llm_instance()
+            
+            if llm.use_claude:
+                response = llm._call_claude(prompt)
+            else:
+                response = llm._call_openai(prompt)
+                
+            json_str = llm._extract_json(response)
             suggestions = json.loads(json_str)
             
             # Convert suggestions to investigation targets
@@ -953,10 +1255,8 @@ Be creative and specific. Think of sources we haven't tried yet.
             logger.info(f"Reached maximum iterations ({self.max_iterations})")
             return False
         
-        # Check if we've been idle for too long
-        if self.idle_iterations >= self.max_idle_iterations:
-            logger.info(f"Reached maximum idle iterations ({self.max_idle_iterations})")
-            return False
+        # Removed idle iterations check to allow more thorough investigation
+        # This allows the agent to process all targets in the research queue
         
         # Check if we've exceeded the maximum runtime
         elapsed_time = time.time() - self.start_time
@@ -966,18 +1266,159 @@ Be creative and specific. Think of sources we haven't tried yet.
         
         return True
     
-    def _is_duplicate_discovery(self, discovery: Dict[str, Any]) -> bool:
-        """Check if a discovery is a duplicate of an existing one."""
-        discovery_id = discovery.get('id')
-        discovery_content = discovery.get('content', '')
+    def _normalize_content(self, content: str, content_type: str = None) -> str:
+        """
+        Normalize content for consistent duplicate detection.
         
-        for existing in self.discoveries:
-            if existing.get('id') == discovery_id:
-                return True
+        Args:
+            content: The content string to normalize
+            content_type: The type of content being normalized (e.g., 'name', 'username')
             
-            # For text-based artifacts, check content similarity
-            if existing.get('content') == discovery_content and discovery_content:
+        Returns:
+            Normalized string for comparison
+        """
+        if not content:
+            return ""
+        
+        # Convert to lowercase
+        normalized = content.lower()
+        
+        # Remove excess whitespace (including tabs, newlines)
+        normalized = " ".join(normalized.split())
+        
+        # Special handling for name artifacts
+        if content_type == 'name':
+            # More aggressive normalization for names
+            # Remove all special characters and punctuation
+            normalized = re.sub(r'[^\w\s]', '', normalized)
+            
+            # Remove common titles and suffixes
+            for title in ['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'sir', 'lord', 'lady']:
+                normalized = re.sub(r'^' + title + r'\s+', '', normalized)
+                
+            # Remove generational suffixes
+            for suffix in ['jr', 'sr', 'ii', 'iii', 'iv', 'v']:
+                normalized = re.sub(r'\s+' + suffix + r'$', '', normalized)
+        else:
+            # Standard normalization for other content types
+            # Keep some special characters that might be significant for non-name content
+            normalized = re.sub(r'[^\w\s\-\._@]', '', normalized)
+        
+        return normalized.strip()
+    
+    def _is_duplicate_discovery(self, discovery: Dict[str, Any]) -> bool:
+        """
+        Check if a discovery is a duplicate of an existing one.
+        
+        Args:
+            discovery: The discovery to check
+            
+        Returns:
+            True if it's a duplicate, False otherwise
+        """
+        # Get the discovery type
+        discovery_type = discovery.get('type', 'unknown')
+        
+        # Check ID for exact matches (faster check first)
+        discovery_id = discovery.get('id')
+        if discovery_id:
+            for existing in self.discoveries:
+                if existing.get('id') == discovery_id:
+                    logger.info(f"Duplicate discovery detected (ID match): {discovery_id}")
+                    return True
+        
+        # For all artifacts, normalize and check content
+        discovery_content = discovery.get('content', '')
+        if discovery_content:
+            # Use type-specific normalization
+            normalized_content = self._normalize_content(discovery_content, content_type=discovery_type)
+            
+            # Fast lookup in the set of normalized contents
+            if normalized_content and normalized_content in self.unique_discovery_contents:
+                logger.info(f"Duplicate discovery detected (content match): {discovery_content[:50]}... [{discovery_type}]")
                 return True
+        
+        # Handle name artifacts with special treatment
+        if discovery_type == 'name':
+            # Specifically check the 'name' field for name artifacts
+            discovery_name = discovery.get('name', '')
+            
+            # If name field exists and is different from content
+            if discovery_name and discovery_name != discovery_content:
+                # Normalize with special name handling
+                normalized_name = self._normalize_content(discovery_name, content_type='name')
+                
+                if normalized_name and normalized_name in self.unique_discovery_contents:
+                    logger.info(f"Duplicate discovery detected (name field match): {discovery_name}")
+                    return True
+            
+            # Additional check: even if content doesn't match exactly, check if we have very similar names
+            # For names like "Enterprise" that might appear with different capitalization or spacing
+            if discovery_content and discovery_type == 'name':
+                # Get just the core name parts (more aggressive normalization)
+                core_name = re.sub(r'[^\w]', '', discovery_content.lower())
+                
+                # For titles, get the name without titles first
+                for title in ['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'sir', 'lord', 'lady']:
+                    pattern = r'^' + title + r'\s+'
+                    if re.match(pattern, discovery_content.lower()):
+                        # This is a name with a title, extract just the name part
+                        name_without_title = re.sub(pattern, '', discovery_content.lower())
+                        core_name_without_title = re.sub(r'[^\w]', '', name_without_title)
+                        if core_name_without_title:
+                            core_name = core_name_without_title
+                
+                # Check if we have any existing name that matches this core exactly
+                # (We don't do partial name matching as that's too aggressive)
+                for existing in self.discoveries:
+                    if existing.get('type') == 'name':
+                        existing_content = existing.get('content', '')
+                        if existing_content:
+                            # Apply the same title removal logic
+                            existing_core = re.sub(r'[^\w]', '', existing_content.lower())
+                            for title in ['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'sir', 'lord', 'lady']:
+                                pattern = r'^' + title + r'\s+'
+                                if re.match(pattern, existing_content.lower()):
+                                    name_without_title = re.sub(pattern, '', existing_content.lower())
+                                    core_without_title = re.sub(r'[^\w]', '', name_without_title)
+                                    if core_without_title:
+                                        existing_core = core_without_title
+                            
+                            # Check for exact core name match
+                            if core_name and existing_core and core_name == existing_core:
+                                logger.info(f"Duplicate name detected (core match): '{discovery_content}' matches '{existing_content}'")
+                                return True
+        
+        # Additional check for name artifacts against excluded names
+        if discovery_type == 'name' and discovery_content:
+            # Check against excluded names (entity and variations)
+            for excluded in self.excluded_names:
+                # Skip very short excluded names to avoid false positives
+                if len(excluded) < 3:
+                    continue
+                # Check if discovery content contains or is contained by an excluded name
+                if (excluded.lower() in discovery_content.lower() or 
+                    discovery_content.lower() in excluded.lower()):
+                    logger.info(f"Duplicate/excluded name detected (entity match): '{discovery_content}' matches excluded name '{excluded}'")
+                    return True
+        
+        # If we reach here, it's not a duplicate - add normalized content to our set
+        if discovery_content:
+            normalized_content = self._normalize_content(discovery_content, content_type=discovery_type)
+            if normalized_content:
+                self.unique_discovery_contents.add(normalized_content)
+                
+        # Also add the name for name artifacts
+        if discovery_type == 'name':
+            discovery_name = discovery.get('name', '')
+            if discovery_name and discovery_name != discovery_content:
+                normalized_name = self._normalize_content(discovery_name, content_type='name')
+                if normalized_name:
+                    self.unique_discovery_contents.add(normalized_name)
+        
+        # Periodically log deduplication statistics (every 100 discoveries)
+        if len(self.unique_discovery_contents) % 100 == 0:
+            logger.info(f"Deduplication statistics: {len(self.unique_discovery_contents)} unique contents tracked")
         
         return False
     
@@ -1223,9 +1664,16 @@ Please provide a detailed summary of the investigation results, including:
 Write in a professional, analytical tone appropriate for an investigation report.
 """
         
-        # Call the LLM
+        # Call the LLM with alternating models
         try:
-            summary = self.llm._call_claude(prompt)
+            # Use our alternating LLM functionality
+            llm = self._get_llm_instance()
+            
+            if llm.use_claude:
+                summary = llm._call_claude(prompt)
+            else:
+                summary = llm._call_openai(prompt)
+                
             return summary
         except Exception as e:
             logger.error(f"Error generating investigation summary: {str(e)}")
